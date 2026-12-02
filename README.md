@@ -7,7 +7,17 @@ The M-Digital internal tool HR uses to run **booking campaigns**, such as role r
 | Who | Link |
 |---|---|
 | Participant | `https://<domaine>/?t=<jeton personnel>`: copied from the **Suivi** tab, sent with the **E-mail** button, or exported to Excel |
-| HR (admin) | `https://<domaine>/?admin=<jeton admin>`: one link per administrator, which can be revoked in **Paramètres** |
+| HR space | `https://<domaine>/`, then **Se connecter avec Microsoft** once Microsoft sign-in is enabled. During the transition, use the personal access link `?admin=<jeton>`. |
+
+## Roles
+
+| Role | Campaigns | Directory | Settings, users, rooms |
+|---|---|---|---|
+| Administrateur | All of them; can do everything | Manage | Manage |
+| RH | Create; manage all campaigns, or only the ones they own | Manage | No access |
+| Lecture seule | See progress, without links or emails | No access | No access |
+
+Each campaign has **owners**: whoever created it, plus anyone added in its settings.
 
 ## What HR can do
 
@@ -18,6 +28,8 @@ The M-Digital internal tool HR uses to run **booking campaigns**, such as role r
 - **Directory**: import by pasting from Excel. Existing emails are updated, not duplicated. People who leave are deactivated, and their history is kept.
 - **Confidentiality**: names on booked slots can be shown or hidden per campaign.
 - **Rules**: minimum booking notice, deadline, one booking per person per campaign.
+- **Rooms**: one room per campaign, added to the invite. Two overlapping bookings in the same room are refused, even across different campaigns.
+- **Paramètres** (admins): users and roles, sign-in mode, rooms, the Power Automate flow (with a test), the tool's name and the HR contact.
 
 ## Architecture
 
@@ -25,6 +37,17 @@ The M-Digital internal tool HR uses to run **booking campaigns**, such as role r
 - **Data**: Supabase project `mdigital-rdv-directeurs` (eu-west-3). Tables are prefixed `rdv_`, and RLS blocks all direct access. Everything goes through `SECURITY DEFINER` functions (`rdv_*`), each of which checks the token it is given.
 - **Locking**: `UNIQUE(slot_id)` and `UNIQUE(participant_id)` on `rdv_bookings`. The slot row is locked during booking (`FOR UPDATE`), and a trigger forbids changing a booking (only HR can delete it).
 - **Invites**: when a booking is made, `pg_net` POSTs the payload to a Power Automate flow (trigger *When a Teams webhook request is received*). The flow then runs *Create a Teams meeting* (or *Create event (V4)* for on-site meetings). These are standard connectors and need no premium license.
+
+## Microsoft sign-in (one-time setup with IT)
+
+1. In Entra ID, go to App registrations and create « Rendez-vous RH ». Account type: this organization only. Web redirect URI: `https://xyckgatnleldpurkhkxa.supabase.co/auth/v1/callback`.
+2. Create a client secret and note when it expires. In the manifest, add the optional claims `email` and `xms_edov` to the ID token, and `xms_edov` to the access token.
+3. In Supabase, open Authentication → Providers → **Azure**. Enter the client ID, the secret, and `https://login.microsoftonline.com/<tenant-id>`. Under URL Configuration, set the Site URL to `https://mdigital-rdv.vercel.app/`.
+4. In the tool's Paramètres: add each user's email, switch to « Microsoft + liens », test sign-in, then switch to « Microsoft uniquement ».
+
+## Database
+
+Migrations are in `supabase/migrations/`. Earlier versions are in the Supabase project's migration history.
 
 ## Updating
 

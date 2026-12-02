@@ -37,17 +37,54 @@ const MSG = {
   title_required: 'Donnez un titre à la campagne.',
   no_webhook: "Enregistrez d'abord l'URL du flux Power Automate (Paramètres).",
   bad_url: "L'URL doit commencer par https://",
-  cannot_remove_self: 'Vous ne pouvez pas révoquer votre propre accès.',
+  cannot_remove_self: 'Vous ne pouvez pas retirer vos propres droits d’administrateur.',
+  forbidden: 'Votre rôle ne permet pas cette action.',
+  not_member: 'Votre compte Microsoft n’a pas encore accès à l’espace RH.',
+  room_busy: 'La salle est déjà réservée sur ce créneau par une autre campagne.',
+  room_invalid: 'Donnez un nom à la salle.',
+  room_in_use: 'Cette salle est utilisée par une campagne en cours : changez la salle de la campagne d’abord.',
+  no_admin_email: 'Renseignez d’abord l’e-mail Microsoft d’au moins un administrateur, sinon personne ne pourrait se connecter.',
+  bad_setting: 'Valeur non valide.',
   network: 'Connexion impossible. Vérifiez votre réseau et réessayez.'
 };
+
+/* ---------------- Microsoft sign-in (Supabase Auth, provider azure) ---------------- */
+const SESSION_KEY = 'rdv_ms_session';
+let session = null, authError = null;
+try { session = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch (_) {}
+function saveSession(s) { session = s; try { s ? localStorage.setItem(SESSION_KEY, JSON.stringify(s)) : localStorage.removeItem(SESSION_KEY); } catch (_) {} }
+(function captureAuthReturn() {
+  const frag = location.hash.replace(/^#/, '');
+  if (frag.includes('access_token=')) {
+    const q = new URLSearchParams(frag);
+    saveSession({ access_token: q.get('access_token'), refresh_token: q.get('refresh_token'), expires_at: Date.now() + (+q.get('expires_in') || 3600) * 1000 });
+    history.replaceState(null, '', location.pathname + location.search + '#/');
+  } else if (frag.includes('error_description=') || frag.includes('error=')) {
+    authError = new URLSearchParams(frag).get('error_description') || 'Connexion refusée';
+    history.replaceState(null, '', location.pathname + location.search + '#/');
+  }
+})();
+async function freshToken() {
+  if (!session) return null;
+  if (Date.now() < session.expires_at - 60000) return session.access_token;
+  try {
+    const r = await fetch(SB_URL + '/auth/v1/token?grant_type=refresh_token', { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: SB_KEY }, body: JSON.stringify({ refresh_token: session.refresh_token }) });
+    if (!r.ok) throw new Error('refresh');
+    const d = await r.json();
+    saveSession({ access_token: d.access_token, refresh_token: d.refresh_token, expires_at: Date.now() + (d.expires_in || 3600) * 1000 });
+    return session.access_token;
+  } catch (_) { saveSession(null); return null; }
+}
+const signIn = () => { location.href = SB_URL + '/auth/v1/authorize?provider=azure&scopes=email&redirect_to=' + encodeURIComponent(BASE); };
+const signOut = () => { saveSession(null); location.href = BASE; };
 const msg = e => MSG[e && e.code] || 'Une erreur est survenue. Réessayez dans un instant.';
 
-async function rpc(fn, args) {
+async function rpc(fn, args, bearer) {
   let r;
   try {
     r = await fetch(SB_URL + '/rest/v1/rpc/' + fn, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', apikey: SB_KEY, Authorization: 'Bearer ' + SB_KEY },
+      headers: { 'Content-Type': 'application/json', apikey: SB_KEY, Authorization: 'Bearer ' + (bearer || SB_KEY) },
       body: JSON.stringify(args || {})
     });
   } catch (_) { throw new AppError('network'); }
@@ -56,7 +93,7 @@ async function rpc(fn, args) {
   if (!r.ok) throw new AppError((data && data.message) || 'error');
   return data;
 }
-const api = (fn, args) => rpc('rdv_a_' + fn, Object.assign({ p_token: ATOKEN }, args || {}));
+const api = async (fn, args) => rpc('rdv_a_' + fn, Object.assign({ p_token: ATOKEN }, args || {}), await freshToken());
 
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
@@ -213,7 +250,7 @@ function renderBoard() {
       c.description ? h('p', { class: 'lead', style: 'white-space:pre-line' }, c.description) : null,
       h('p', { style: 'margin:16px 0 0' }, 'Bonjour ', h('strong', null, me.name), me.department ? h('span', { class: 'muted' }, ' · ' + me.department) : null)),
     h('div', { class: 'info' },
-      h('div', null, h('span', { class: 'kicker' }, 'Format'), h('span', null, c.mode === 'teams' ? 'Réunion Microsoft Teams' : 'Sur place' + (c.location ? ' · ' + c.location : ''))),
+      h('div', null, h('span', { class: 'kicker' }, 'Format'), h('span', null, (c.mode === 'teams' ? 'Réunion Microsoft Teams' : 'Sur place') + (c.location ? ' · ' + c.location : ''))),
       c.close_at ? h('div', null, h('span', { class: 'kicker' }, 'Réserver avant le'), h('span', null, cap(fmtDate.format(D(c.close_at))) + ', ' + hm(c.close_at))) : null,
       h('div', null, h('span', { class: 'kicker' }, 'Fuseau'), h('span', null, 'Heure du Maroc'))),
     mine ? h('div', { class: 'banner ok' }, h('strong', null, 'Votre créneau est réservé : ' + when(mine.start, mine.end) + '.'), h('br'),
@@ -254,10 +291,33 @@ const statusBadge = s => h('span', { class: 'badge ' + STATUS[s][1] }, STATUS[s]
 let me = null;
 const go = hash => { location.hash = hash; };
 
+const ROLES = { admin: 'Administrateur', rh: 'RH', viewer: 'Lecture seule' };
+const isAdmin = () => me && me.role === 'admin';
+const canWork = () => me && me.role !== 'viewer';
+
 function renderNav(active) {
   const link = (href, label, key) => h('a', { href, class: active === key ? 'on' : null }, label);
-  put(nav, h('nav', { class: 'nav' }, link('#/', 'Campagnes', 'c'), link('#/annuaire', 'Annuaire', 'p'), link('#/parametres', 'Paramètres', 's')),
-    me ? h('span', { class: 'who' }, me.name) : null);
+  put(nav, h('nav', { class: 'nav' }, link('#/', 'Campagnes', 'c'), canWork() ? link('#/annuaire', 'Annuaire', 'p') : null, isAdmin() ? link('#/parametres', 'Paramètres', 's') : null),
+    me ? h('span', { class: 'who' }, me.name, ' · ', ROLES[me.role] || me.role,
+      session ? [' · ', h('a', { href: '#', onclick: e => { e.preventDefault(); signOut(); }, style: 'color:inherit' }, 'Déconnexion')] : null) : null);
+}
+async function renderLogin(reason) {
+  put(nav);
+  let cfg = { hr_login: 'links' };
+  try { cfg = await rpc('rdv_public_config', {}); setAppTitle(cfg.app_title); } catch (_) {}
+  const ms = cfg.hr_login !== 'links';
+  document.title = 'Espace RH · M-AUTOMOTIV';
+  put(app, h('div', { class: 'fatal', style: 'text-align:left;max-width:560px' },
+    h('span', { class: 'kicker kline' }, 'Espace RH'),
+    h('h1', null, 'Connexion'),
+    reason === 'not_member' ? h('div', { class: 'banner warn', style: 'margin:0 0 20px' }, msg({ code: 'not_member' }), ' Demandez à un administrateur de vous ajouter avec l’adresse de votre compte Microsoft.') : null,
+    reason === 'revoked' ? h('div', { class: 'banner warn', style: 'margin:0 0 20px' }, msg({ code: 'not_admin' })) : null,
+    authError ? h('div', { class: 'banner warn', style: 'margin:0 0 20px' }, 'Microsoft a refusé la connexion : ', authError) : null,
+    h('p', { class: 'lead' }, ms ? 'Connectez-vous avec votre compte professionnel M-AUTOMOTIV.' : 'L’espace RH s’ouvre avec votre lien personnel d’accès. Demandez-le à un administrateur.'),
+    h('div', { class: 'row', style: 'margin-top:24px' },
+      ms ? h('button', { type: 'button', class: 'btn btn-violet arrow', onclick: signIn }, 'Se connecter avec Microsoft') : null,
+      session ? h('button', { type: 'button', class: 'btn btn-line', onclick: signOut }, 'Se déconnecter') : null),
+    h('p', { class: 'muted', style: 'font-size:13.5px;margin-top:28px' }, 'Vous êtes participant à une campagne ? Utilisez le lien personnel reçu par e-mail.')));
 }
 async function route() {
   const parts = (location.hash.replace(/^#\/?/, '') || '').split('/');
@@ -265,20 +325,25 @@ async function route() {
   try {
     if (!me) { me = await api('whoami'); setAppTitle(me.app_title); }
     if (parts[0] === 'c' && parts[1]) { renderNav('c'); await viewCampaign(parts[1], parts[2] || 'suivi'); }
-    else if (parts[0] === 'annuaire') { renderNav('p'); await viewPeople(); }
-    else if (parts[0] === 'parametres') { renderNav('s'); await viewSettings(); }
+    else if (parts[0] === 'annuaire' && canWork()) { renderNav('p'); await viewPeople(); }
+    else if (parts[0] === 'parametres' && isAdmin()) { renderNav('s'); await viewSettings(); }
     else { renderNav('c'); await viewCampaigns(); }
   } catch (e) {
-    if (e.code === 'not_admin') { put(nav); fatal('Accès refusé', msg(e)); }
+    me = null;
+    if (e.code === 'not_admin') renderLogin(ATOKEN ? 'revoked' : null);
+    else if (e.code === 'not_member') renderLogin('not_member');
+    else if (e.code === 'not_found') { fatal('Introuvable', 'Cette campagne n’existe pas ou ne vous est pas attribuée.'); }
     else fatal('Oups', msg(e));
   }
 }
 
 /* ---------- campaigns list ---------- */
 async function viewCampaigns() {
-  const list = await api('campaigns');
+  const all = await api('campaigns');
   document.title = 'Campagnes · Rendez-vous RH';
-  const newBtn = h('button', { type: 'button', class: 'btn btn-violet arrow', onclick: newCampaign }, 'Nouvelle campagne');
+  const newBtn = canWork() ? h('button', { type: 'button', class: 'btn btn-violet arrow', onclick: newCampaign }, 'Nouvelle campagne') : null;
+  let onlyMine = false;
+  const gridBox = h('div');
   const card = c => {
     const pct = c.participants ? Math.round(100 * c.booked / c.participants) : 0;
     return h('a', { class: 'ccard', href: '#/c/' + c.id },
@@ -289,16 +354,25 @@ async function viewCampaigns() {
         h('span', null, h('strong', { class: 'num' }, c.booked + ' / ' + c.participants), ' réservés'),
         h('span', { class: 'muted num' }, plural(c.free_future, 'créneau libre', 'créneaux libres'))),
         h('div', { class: 'bar' }, h('i', { style: 'width:' + pct + '%' }))),
-      h('span', { class: 'kicker', style: 'color:var(--violet)' }, 'Ouvrir →'));
+      h('div', { class: 'spread' }, h('span', { class: 'kicker', style: 'color:var(--violet)' }, 'Ouvrir →'),
+        (c.owners || []).length ? h('span', { class: 'muted', style: 'font-size:12.5px' }, 'Resp. ' + c.owners.join(', ')) : null));
   };
+  const draw = () => {
+    const list = onlyMine ? all.filter(c => c.mine) : all;
+    put(gridBox, list.length ? h('div', { class: 'grid-cards' }, list.map(card))
+      : h('div', { class: 'empty' }, all.length ? 'Aucune campagne dont vous êtes responsable.' : canWork() ? 'Aucune campagne. Créez la première avec « Nouvelle campagne ».' : 'Aucune campagne ne vous est encore attribuée.'));
+  };
+  const chipAll = h('button', { type: 'button', class: 'chip on', onclick: () => { onlyMine = false; chipAll.classList.add('on'); chipMine.classList.remove('on'); draw(); } }, 'Toutes · ' + all.length);
+  const chipMine = h('button', { type: 'button', class: 'chip', onclick: () => { onlyMine = true; chipMine.classList.add('on'); chipAll.classList.remove('on'); draw(); } }, 'Mes campagnes · ' + all.filter(c => c.mine).length);
   put(app,
     h('section', { class: 'hero spread', style: 'align-items:flex-end' },
       h('div', null, h('span', { class: 'kicker kline' }, 'Ressources humaines'), h('h1', null, 'Campagnes de rendez-vous'),
         h('p', { class: 'lead' }, 'Entretiens, cadrages, visites : chaque campagne a ses créneaux, ses participants et ses liens personnels. Une réservation est verrouillée : personne ne peut prendre ou modifier le créneau d’un autre.')),
       newBtn),
-    !me.webhook ? h('div', { class: 'banner warn' }, h('strong', null, 'Invitations Outlook non configurées. '), 'Les réservations fonctionnent, mais aucune invitation ne part tant que le flux Power Automate n’est pas branché. ', h('a', { href: '#/parametres' }, 'Configurer')) : null,
-    list.length ? h('div', { class: 'grid-cards' }, list.map(card))
-      : h('div', { class: 'empty' }, 'Aucune campagne. Créez la première avec « Nouvelle campagne ».'));
+    !me.webhook && isAdmin() ? h('div', { class: 'banner warn' }, h('strong', null, 'Invitations Outlook non configurées. '), 'Les réservations fonctionnent, mais aucune invitation ne part tant que le flux Power Automate n’est pas branché. ', h('a', { href: '#/parametres' }, 'Configurer')) : null,
+    canWork() && all.some(c => c.mine) ? h('div', { class: 'chips', style: 'margin-top:22px' }, chipAll, chipMine) : null,
+    gridBox);
+  draw();
 }
 async function newCampaign() {
   const v = await formBox('Nouvelle campagne', [
@@ -317,21 +391,24 @@ async function viewCampaign(id, tab) {
   const booked = P.filter(p => p.booking_id).length;
   const freeFuture = S.filter(s => !s.booking_id && D(s.starts_at).getTime() > now);
   const reload = () => viewCampaign(id, tab);
+  const edit = !!data.can_edit;
+  if (!edit && (tab === 'participants' || tab === 'parametres')) tab = 'suivi';
 
   const setStatus = async (st, btn) => {
     if (st === 'open' && !S.length) { toast('Ajoutez des créneaux avant d’ouvrir la campagne.', true); return; }
     if (await run(btn, () => api('campaign_save', { p_id: id, p_data: { status: st } }))) { toast(st === 'open' ? 'Campagne ouverte : les liens fonctionnent.' : st === 'closed' ? 'Campagne clôturée.' : 'Campagne repassée en brouillon.'); reload(); }
   };
   const actions = [];
-  if (c.status === 'draft') actions.push(h('button', { type: 'button', class: 'btn btn-signal arrow', onclick: e => setStatus('open', e.currentTarget) }, 'Ouvrir la campagne'));
-  if (c.status === 'open') actions.push(h('button', { type: 'button', class: 'btn btn-line', onclick: e => setStatus('closed', e.currentTarget) }, 'Clôturer'));
-  if (c.status === 'closed') actions.push(h('button', { type: 'button', class: 'btn btn-line', onclick: e => setStatus('open', e.currentTarget) }, 'Rouvrir'));
-  actions.push(h('button', { type: 'button', class: 'btn btn-line', onclick: async e => {
+  if (!edit) actions.push(h('span', { class: 'badge b-wait' }, 'Lecture seule'));
+  else if (c.status === 'draft') actions.push(h('button', { type: 'button', class: 'btn btn-signal arrow', onclick: e => setStatus('open', e.currentTarget) }, 'Ouvrir la campagne'));
+  if (edit && c.status === 'open') actions.push(h('button', { type: 'button', class: 'btn btn-line', onclick: e => setStatus('closed', e.currentTarget) }, 'Clôturer'));
+  if (edit && c.status === 'closed') actions.push(h('button', { type: 'button', class: 'btn btn-line', onclick: e => setStatus('open', e.currentTarget) }, 'Rouvrir'));
+  if (edit) actions.push(h('button', { type: 'button', class: 'btn btn-line', onclick: async e => {
     if (!await confirmBox('Dupliquer la campagne ?', 'Une copie en brouillon est créée avec les mêmes paramètres et les mêmes participants (nouveaux liens). Les créneaux ne sont pas copiés.', 'Dupliquer')) return;
     const nid = await run(e.currentTarget, () => api('campaign_duplicate', { p_id: id })); if (nid) { toast('Copie créée.'); go('#/c/' + nid + '/parametres'); }
   } }, 'Dupliquer'));
 
-  const T = [['suivi', 'Suivi'], ['creneaux', 'Créneaux'], ['participants', 'Participants'], ['parametres', 'Paramètres']];
+  const T = edit ? [['suivi', 'Suivi'], ['creneaux', 'Créneaux'], ['participants', 'Participants'], ['parametres', 'Paramètres']] : [['suivi', 'Suivi'], ['creneaux', 'Créneaux']];
   const body = h('div');
   put(app,
     h('section', { class: 'hero' },
@@ -346,10 +423,10 @@ async function viewCampaign(id, tab) {
       h('div', { class: 'stat' }, h('b', null, freeFuture.length), h('span', null, 'Créneaux libres'))),
     h('nav', { class: 'tabs' }, T.map(([k, l]) => h('a', { href: '#/c/' + id + '/' + k, class: tab === k ? 'on' : null }, l))),
     body);
-  const ctx = { id, c, P, S, freeFuture, reload, body };
+  const ctx = { id, c, P, S, freeFuture, reload, body, edit, data };
   if (tab === 'creneaux') tabSlots(ctx);
   else if (tab === 'participants') await tabParticipants(ctx);
-  else if (tab === 'parametres') tabSettings(ctx);
+  else if (tab === 'parametres') await tabSettings(ctx);
   else tabFollow(ctx);
 }
 
@@ -362,16 +439,16 @@ function fillTemplate(tpl, c, p) {
 }
 const mailto = (c, p) => 'mailto:' + encodeURIComponent(p.email) + '?subject=' + encodeURIComponent(c.title) + '&body=' + encodeURIComponent(fillTemplate(c.email_template, c, p));
 
-function tabFollow({ id, c, P, S, freeFuture, reload, body }) {
+function tabFollow({ id, c, P, S, freeFuture, reload, body, edit }) {
   let filter = 'all', q = '';
   const pending = P.filter(p => !p.booking_id);
   const tableBox = h('div');
-  const checklist = c.status === 'draft' ? h('div', { class: 'card' },
+  const checklist = edit && c.status === 'draft' ? h('div', { class: 'card' },
     h('h2', null, 'Mise en route'), h('p', { class: 'muted', style: 'margin:0' }, 'Quatre étapes avant d’envoyer les liens.'),
     h('ul', { class: 'checklist' }, [
       [P.length > 0, 'Ajouter les participants', '#/c/' + id + '/participants'],
       [S.length > 0, 'Créer les créneaux', '#/c/' + id + '/creneaux'],
-      [!!me.webhook, 'Brancher les invitations Outlook (une seule fois)', '#/parametres'],
+      [!!me.webhook, 'Brancher les invitations Outlook (une seule fois, par un administrateur)', isAdmin() ? '#/parametres' : null],
       [false, 'Ouvrir la campagne, puis envoyer les liens (bouton E-mail ou export)', null]
     ].map(([done, label, href]) => h('li', { class: done ? 'done' : null }, h('span', { class: 'dot' }, done ? '✓' : ''), h('span', { class: 'l' }, href && !done ? h('a', { href }, label) : label))))) : null;
 
@@ -398,14 +475,14 @@ function tabFollow({ id, c, P, S, freeFuture, reload, body }) {
 
   const draw = () => {
     const rows = P.filter(p => (filter === 'all' || (filter === 'wait' ? !p.booking_id : !!p.booking_id)) &&
-      (!q || (p.name + ' ' + (p.department || '') + ' ' + p.email).toLowerCase().includes(q)));
+      (!q || (p.name + ' ' + (p.department || '') + ' ' + (p.email || '')).toLowerCase().includes(q)));
     put(tableBox, P.length ? h('div', { class: 'tw' }, h('table', null,
-      h('thead', null, h('tr', null, h('th', null, 'Participant'), h('th', null, 'Créneau'), h('th', null, 'Invitation'), h('th', null, ''))),
+      h('thead', null, h('tr', null, h('th', null, 'Participant'), h('th', null, 'Créneau'), h('th', null, 'Invitation'), edit ? h('th', null, '') : null)),
       h('tbody', null, rows.length ? rows.map(p => h('tr', null,
         h('td', null, h('strong', null, p.name), h('span', { class: 'sub' }, [p.department, p.job_title].filter(Boolean).join(' · ') || p.email)),
         h('td', null, p.booking_id ? [h('span', { class: 'badge b-booked' }, 'Réservé'), h('span', { class: 'sub num' }, when(p.starts_at, p.ends_at)), p.booked_by === 'admin' ? h('span', { class: 'sub' }, 'Réservé par les RH') : null] : h('span', { class: 'badge b-wait' }, 'En attente')),
         h('td', null, invite(p)),
-        h('td', { class: 'acts' },
+        !edit ? null : h('td', { class: 'acts' },
           h('button', { type: 'button', class: 'btn btn-ghost', onclick: async () => toast(await copy(linkOf(p)) ? 'Lien de ' + p.name + ' copié.' : 'Copie impossible.') }, 'Lien'),
           h('a', { class: 'btn btn-ghost', href: mailto(c, p) }, 'E-mail'),
           p.booking_id ? [h('button', { type: 'button', class: 'btn btn-ghost', onclick: async () => { if (await run(null, () => api('resend', { p_booking: p.booking_id }))) { toast('Invitation renvoyée.'); setTimeout(reload, 2500); } } }, 'Renvoyer'),
@@ -413,7 +490,7 @@ function tabFollow({ id, c, P, S, freeFuture, reload, body }) {
             : [h('button', { type: 'button', class: 'btn btn-ghost', onclick: () => bookFor(p) }, 'Réserver pour'),
                h('button', { type: 'button', class: 'btn btn-ghost danger', onclick: () => remove(p) }, 'Retirer')])))
         : h('tr', null, h('td', { colspan: 4, class: 'muted' }, 'Aucun résultat.')))))
-      : h('div', { class: 'empty' }, 'Aucun participant. ', h('a', { href: '#/c/' + id + '/participants' }, 'Ajouter depuis l’annuaire')));
+      : h('div', { class: 'empty' }, 'Aucun participant. ', edit ? h('a', { href: '#/c/' + id + '/participants' }, 'Ajouter depuis l’annuaire') : null));
   };
   const chip = (k, label) => h('button', { type: 'button', class: 'chip' + (filter === k ? ' on' : ''), onclick: () => { filter = k; put(chipsBox, chips()); draw(); } }, label);
   const chips = () => [chip('all', 'Tous · ' + P.length), chip('wait', 'En attente · ' + pending.length), chip('ok', 'Réservés · ' + (P.length - pending.length))];
@@ -430,14 +507,14 @@ function tabFollow({ id, c, P, S, freeFuture, reload, body }) {
   };
   put(body, checklist,
     h('div', { class: 'spread', style: 'margin-top:20px' }, h('div', { class: 'row', style: 'align-items:center' }, chipsBox, search),
-      h('div', { class: 'row' },
+      !edit ? null : h('div', { class: 'row' },
         h('button', { type: 'button', class: 'btn btn-line btn-sm', disabled: !pending.length, onclick: async () => toast(await copy(pending.map(p => p.name + ' : ' + linkOf(p)).join('\n')) ? plural(pending.length, 'lien copié', 'liens copiés') + ' (personnes en attente).' : 'Copie impossible.') }, 'Copier les liens en attente'),
         h('button', { type: 'button', class: 'btn btn-line btn-sm', disabled: !P.length, onclick: exportCsv }, 'Exporter (Excel)'))),
     tableBox);
   draw();
 }
 
-function tabSlots({ id, c, S, reload, body }) {
+function tabSlots({ id, c, S, reload, body, edit }) {
   const now = Date.now();
   const first = (() => { let d = new Date(dayKey(new Date(now + 86400000)) + 'T12:00:00Z'); while (d.getUTCDay() === 0 || d.getUTCDay() === 6) d = new Date(d.getTime() + 86400000); return d.toISOString().slice(0, 10); })();
   const from = h('input', { type: 'date', value: first }), to = h('input', { type: 'date', value: first });
@@ -474,7 +551,7 @@ function tabSlots({ id, c, S, reload, body }) {
     const past = D(s.ends_at).getTime() <= now;
     rows.push(h('tr', null, h('td', { class: 'num', style: 'white-space:nowrap' }, range(s.starts_at, s.ends_at)),
       h('td', null, s.booking_id ? [h('span', { class: 'badge b-booked' }, 'Réservé'), ' ', s.name, s.department ? h('span', { class: 'sub' }, s.department) : null] : h('span', { class: 'badge b-wait' }, past ? 'Passé' : 'Libre')),
-      h('td', { class: 'acts' }, s.booking_id ? null : [
+      h('td', { class: 'acts' }, s.booking_id || !edit ? null : [
         !past ? h('button', { type: 'button', class: 'btn btn-ghost', onclick: () => editSlot(s) }, 'Modifier') : null,
         h('button', { type: 'button', class: 'btn btn-ghost danger', onclick: async () => { if (await run(null, () => api('slot_delete', { p_slot: s.id }))) { toast('Créneau supprimé.'); reload(); } } }, 'Supprimer')])));
   }
@@ -490,7 +567,7 @@ function tabSlots({ id, c, S, reload, body }) {
     if (await run(null, () => api('slot_update', { p_slot: s.id, p_starts_at: start.toISOString(), p_ends_at: end.toISOString() }))) { toast('Créneau modifié.'); reload(); }
   }
   put(body,
-    h('div', { class: 'card' }, h('h2', null, 'Générer des créneaux'),
+    !edit ? null : h('div', { class: 'card' }, h('h2', null, 'Générer des créneaux'),
       h('p', { class: 'muted', style: 'margin:0 0 18px' }, 'Choisissez une période, des jours et une plage horaire : l’outil découpe les créneaux. Un créneau réservé ne peut pas être supprimé ; libérez-le depuis le Suivi.'),
       h('div', { class: 'row' }, h('label', { class: 'f' }, h('span', null, 'Du'), from), h('label', { class: 'f' }, h('span', null, 'Au'), to),
         h('div', { class: 'f' }, h('span', null, 'Jours'), h('div', { class: 'days' }, days.map(([l, i]) => h('label', null, i, l)))),
@@ -499,7 +576,7 @@ function tabSlots({ id, c, S, reload, body }) {
         h('label', { class: 'f' }, h('span', null, 'Durée (min)'), dur), h('label', { class: 'f' }, h('span', null, 'Pause (min)'), pause), add),
       preview),
     S.length ? h('div', { class: 'tw' }, h('table', null, h('thead', null, h('tr', null, h('th', null, 'Heure'), h('th', null, 'Statut'), h('th', null, ''))), h('tbody', null, rows)))
-      : h('div', { class: 'empty' }, 'Aucun créneau. Générez-les ci-dessus.'));
+      : h('div', { class: 'empty' }, edit ? 'Aucun créneau. Générez-les ci-dessus.' : 'Aucun créneau pour le moment.'));
 }
 
 async function tabParticipants({ id, P, reload, body }) {
@@ -537,7 +614,8 @@ async function tabParticipants({ id, P, reload, body }) {
   draw();
 }
 
-function tabSettings({ id, c, P, reload, body }) {
+async function tabSettings({ id, c, P, reload, body, data: cd }) {
+  const [rooms, team] = await Promise.all([api('rooms'), cd.can_owners ? api('team') : Promise.resolve([])]);
   const F = {};
   const inp = (k, attrs) => (F[k] = h('input', Object.assign({ type: 'text', value: c[k] == null ? '' : c[k] }, attrs || {})));
   const ta = (k, rows) => (F[k] = h('textarea', { rows: rows || 4 }, c[k] || ''));
@@ -548,6 +626,9 @@ function tabSettings({ id, c, P, reload, body }) {
   const dStart = h('input', { type: 'time', value: c.day_start || '09:00', step: 300 }), dEnd = h('input', { type: 'time', value: c.day_end || '12:00', step: 300 });
   const wd = c.weekdays || [1, 2, 3, 4, 5];
   const wdBoxes = WEEK.map(([l, n]) => { const i = h('input', { type: 'checkbox', checked: wd.includes(n) }); i.dataset.n = n; return [l, i]; });
+  const roomSel = h('select', null, h('option', { value: '' }, 'Aucune salle'), rooms.filter(r => r.active || r.id === c.room_id).map(r => h('option', { value: r.id, selected: r.id === c.room_id }, r.name + (r.location ? ' · ' + r.location : '') + (r.capacity ? ' (' + r.capacity + ' pl.)' : ''))));
+  const owners = new Set(cd.owners || []);
+  const ownerBoxes = team.map(t => { const i = h('input', { type: 'checkbox', checked: owners.has(t.id) }); i.dataset.id = t.id; return [t, i]; });
   const save = h('button', { type: 'button', class: 'btn btn-violet', onclick: async e => {
     const data = {
       title: F.title.value, description: F.description.value, mode: modeT.checked ? 'teams' : 'onsite', location: F.location.value,
@@ -555,7 +636,8 @@ function tabSettings({ id, c, P, reload, body }) {
       day_start: dStart.value || '09:00', day_end: dEnd.value || '12:00', weekdays: wdBoxes.filter(([, i]) => i.checked).map(([, i]) => +i.dataset.n),
       min_notice_hours: Math.max(0, +F.min_notice_hours.value || 0), close_at: fromCasaInput(closeAt.value),
       show_names: names.checked, meeting_title: F.meeting_title.value, meeting_message: F.meeting_message.value,
-      extra_attendees: F.extra_attendees.value, email_template: F.email_template.value };
+      extra_attendees: F.extra_attendees.value, email_template: F.email_template.value, room_id: roomSel.value };
+    if (cd.can_owners) data.owners = ownerBoxes.filter(([, i]) => i.checked).map(([, i]) => i.dataset.id);
     if (await run(e.currentTarget, () => api('campaign_save', { p_id: id, p_data: data }))) { toast('Paramètres enregistrés.'); reload(); }
   } }, 'Enregistrer');
   put(body,
@@ -564,7 +646,8 @@ function tabSettings({ id, c, P, reload, body }) {
       L('Message aux participants', ta('description', 3), 'Affiché en haut de la page de réservation.'),
       h('div', { class: 'row' },
         h('div', { class: 'f' }, h('span', null, 'Format'), h('div', { class: 'seg' }, h('label', null, modeT, 'Teams'), h('label', null, modeO, 'Sur place'))),
-        L('Lieu (si sur place)', inp('location', { placeholder: 'ex. Siège, salle 2' }), null, true)),
+        L('Salle', roomSel, rooms.length ? 'Ajoutée à l\u2019invitation ; une salle ne peut pas être réservée deux fois au même moment.' : (isAdmin() ? 'Créez vos salles dans Paramètres → Salles.' : 'Aucune salle enregistrée.')),
+        L('Lieu (texte libre)', inp('location', { placeholder: 'ex. Siège, 2e étage' }), 'Facultatif : remplace le nom de la salle sur l\u2019invitation.', true)),
       h('div', { class: 'row' },
         L('Délai minimum (heures)', inp('min_notice_hours', { type: 'number', min: 0, max: 336 }), 'On ne peut pas réserver un créneau qui commence avant ce délai.'),
         L('Date limite de réservation', closeAt, 'Facultatif, heure du Maroc.')),
@@ -582,8 +665,11 @@ function tabSettings({ id, c, P, reload, body }) {
       L('Participants RH à inviter aussi', inp('extra_attendees', { placeholder: 'drh@…, assistante.rh@…' }), 'Ajoutés à chaque réunion, en plus de la personne qui réserve.', true)),
     h('div', { class: 'card stack' }, h('h2', null, 'E-mail d’envoi du lien'),
       L('Modèle', ta('email_template', 8), 'Utilisé par le bouton « E-mail » du Suivi (ouvre Outlook). Variables : {prenom}, {nom}, {direction}, {campagne}, {lien}, {date_limite}.')),
+    cd.can_owners ? h('div', { class: 'card stack' }, h('h2', null, 'Responsables'),
+      h('p', { class: 'muted', style: 'margin:0' }, 'Les responsables gèrent la campagne. Un utilisateur RH limité à « ses campagnes » ne voit que celles dont il est responsable.'),
+      team.length ? h('div', { class: 'days' }, ownerBoxes.map(([t, i]) => h('label', null, i, t.name, h('span', { class: 'muted' }, ' · ' + ROLES[t.role])))) : h('p', { class: 'muted' }, 'Aucun utilisateur RH.')) : null,
     h('div', { class: 'row' }, save),
-    h('div', { class: 'card flat', style: 'margin-top:34px' }, h('h3', null, 'Supprimer la campagne'),
+    !cd.can_delete ? null : h('div', { class: 'card flat', style: 'margin-top:34px' }, h('h3', null, 'Supprimer la campagne'),
       h('p', { class: 'muted', style: 'margin:0 0 12px' }, 'Possible uniquement sans réservation. Sinon, clôturez-la : l’historique est conservé.'),
       h('button', { type: 'button', class: 'btn btn-ghost danger', onclick: async e => {
         if (!await confirmBox('Supprimer « ' + c.title + ' » ?', 'Les créneaux et les liens des ' + plural(P.length, 'participant', 'participants') + ' seront supprimés.', 'Supprimer', true)) return;
@@ -648,11 +734,70 @@ async function viewPeople() {
 }
 
 /* ---------- settings ---------- */
-const FLOW_SCHEMA = '{"type":"object","properties":{"type":{"type":"string"},"bookingId":{"type":"string"},"campaign":{"type":"string"},"participantName":{"type":"string"},"participantEmail":{"type":"string"},"department":{"type":"string"},"attendees":{"type":"string"},"start":{"type":"string"},"end":{"type":"string"},"subject":{"type":"string"},"message":{"type":"string"},"online":{"type":"boolean"},"location":{"type":"string"}}}';
+const FLOW_SCHEMA = '{"type":"object","properties":{"type":{"type":"string"},"bookingId":{"type":"string"},"campaign":{"type":"string"},"participantName":{"type":"string"},"participantEmail":{"type":"string"},"department":{"type":"string"},"attendees":{"type":"string"},"start":{"type":"string"},"end":{"type":"string"},"subject":{"type":"string"},"message":{"type":"string"},"online":{"type":"boolean"},"location":{"type":"string"},"room":{"type":"string"},"roomName":{"type":"string"}}}';
+const CALLBACK_URL = SB_URL + '/auth/v1/callback';
 async function viewSettings() {
-  const data = await api('settings');
+  const [data, rooms] = await Promise.all([api('settings'), api('rooms')]);
   document.title = 'Paramètres · Rendez-vous RH';
   const s = data.settings || {};
+  const users = data.admins || [];
+  const L = (label, el, hint, grow) => h('label', { class: 'f' + (grow ? ' grow' : '') }, h('span', null, label), el, hint ? h('small', { class: 'hint' }, hint) : null);
+
+  /* general */
+  const appTitle = h('input', { type: 'text', value: s.app_title || '', placeholder: 'Rendez-vous RH' });
+  const hrContact = h('input', { type: 'text', value: s.hr_contact || '', placeholder: 'les Ressources humaines (rh@…)' });
+
+  /* access */
+  const mode = s.hr_login || 'links';
+  const modeOpts = [['links', 'Liens personnels uniquement', 'Fonctionne dès aujourd’hui, sans l’IT.'],
+                    ['both', 'Microsoft + liens', 'Période de transition : les deux fonctionnent.'],
+                    ['microsoft', 'Microsoft uniquement', 'Recommandé une fois testé : les liens d’accès ne fonctionnent plus.']];
+  const modeRadios = modeOpts.map(([v, label, hint]) => [v, h('input', { type: 'radio', name: 'hrlogin', checked: v === mode }), label, hint]);
+  const noEmail = users.filter(u => u.active && !u.email).length;
+
+  /* users */
+  const userForm = async u => {
+    const v = await formBox(u ? 'Modifier ' + u.name : 'Ajouter un utilisateur', [
+      { key: 'name', label: 'Nom', value: u && u.name },
+      { key: 'email', label: 'E-mail Microsoft', type: 'email', value: u && u.email, hint: 'Adresse professionnelle utilisée pour la connexion Microsoft.' },
+      { key: 'role', label: 'Rôle', type: 'select', value: u ? u.role : 'rh', options: [['admin', 'Administrateur — tout, y compris les paramètres et les accès'], ['rh', 'RH — campagnes, créneaux, annuaire, suivi'], ['viewer', 'Lecture seule — consulte l’avancement, sans liens ni actions']] },
+      { key: 'scope', label: 'Campagnes visibles', type: 'select', value: u && u.all_campaigns === false ? 'mine' : 'all', options: [['all', 'Toutes les campagnes'], ['mine', 'Seulement celles dont il est responsable']] }],
+      u ? 'Enregistrer' : 'Créer l’accès');
+    if (!v) return;
+    const r = await run(null, () => api('user_save', { p_id: u ? u.id : null, p_data: { name: v.name, email: v.email, role: v.role, all_campaigns: v.scope !== 'mine' } }));
+    if (!r) return;
+    if (!u && mode !== 'microsoft') { await copy(BASE + '?admin=' + r.token); toast('Accès créé. Lien copié : transmettez-le en privé.'); }
+    else toast('Enregistré.');
+    me = null; route();
+  };
+  const userRow = u => h('tr', { style: u.active ? null : 'opacity:.55' },
+    h('td', null, h('strong', null, u.name), u.me ? h('span', { class: 'badge b-booked', style: 'margin-left:8px' }, 'Vous') : null,
+      h('span', { class: 'sub' }, u.email || h('span', { style: 'color:var(--signal-ink)' }, 'E-mail Microsoft à renseigner'))),
+    h('td', null, h('span', { class: 'badge ' + (u.role === 'admin' ? 'b-open' : u.role === 'rh' ? 'b-booked' : 'b-wait') }, ROLES[u.role]),
+      h('span', { class: 'sub' }, u.role === 'admin' || u.all_campaigns ? 'Toutes les campagnes' : plural(u.campaigns, 'campagne attribuée', 'campagnes attribuées'))),
+    h('td', { class: 'muted', style: 'font-size:13px' }, u.last_seen_at ? 'Vu le ' + fmtShort.format(D(u.last_seen_at)) + ' ' + hm(u.last_seen_at) : 'Jamais connecté', !u.active ? h('span', { class: 'sub' }, 'Désactivé') : null),
+    h('td', { class: 'acts' },
+      h('button', { type: 'button', class: 'btn btn-ghost', onclick: () => userForm(u) }, 'Modifier'),
+      mode !== 'microsoft' ? h('button', { type: 'button', class: 'btn btn-ghost', onclick: async () => toast(await copy(BASE + '?admin=' + u.token) ? 'Lien copié : transmettez-le en privé.' : 'Copie impossible.') }, 'Copier le lien') : null,
+      mode !== 'microsoft' ? h('button', { type: 'button', class: 'btn btn-ghost', onclick: async () => {
+        if (!await confirmBox('Générer un nouveau lien pour ' + u.name + ' ?', 'L’ancien lien cesse immédiatement de fonctionner (utile s’il a été transféré).', 'Nouveau lien')) return;
+        const t = await run(null, () => api('user_new_link', { p_id: u.id })); if (t) { await copy(BASE + '?admin=' + t); toast('Nouveau lien copié.'); if (u.me) { location.href = BASE + '?admin=' + t + '#/parametres'; } else viewSettings(); }
+      } }, 'Nouveau lien') : null,
+      !u.me ? h('button', { type: 'button', class: 'btn btn-ghost', onclick: async () => { if (await run(null, () => api('user_save', { p_id: u.id, p_data: { name: u.name, email: u.email, role: u.role, active: !u.active } }))) viewSettings(); } }, u.active ? 'Désactiver' : 'Réactiver') : null,
+      !u.me ? h('button', { type: 'button', class: 'btn btn-ghost danger', onclick: async () => { if (await confirmBox('Supprimer l’accès de ' + u.name + ' ?', 'Ses campagnes restent ; il n’en est plus responsable.', 'Supprimer', true) && await run(null, () => api('user_remove', { p_id: u.id }))) { toast('Accès supprimé.'); viewSettings(); } } }, 'Supprimer') : null));
+
+  /* rooms */
+  const roomForm = async r => {
+    const v = await formBox(r ? 'Modifier ' + r.name : 'Ajouter une salle', [
+      { key: 'name', label: 'Nom', value: r && r.name, placeholder: 'ex. Salle Atlas' },
+      { key: 'location', label: 'Emplacement', value: r && r.location, placeholder: 'ex. Siège, 2e étage' },
+      { key: 'capacity', label: 'Capacité (personnes)', type: 'number', value: r && r.capacity, min: 1, max: 1000 },
+      { key: 'email', label: 'E-mail de la salle Outlook', type: 'email', value: r && r.email, hint: 'Facultatif. Si la salle a une boîte Outlook, elle est invitée et réservée automatiquement dans Outlook.' }]);
+    if (!v) return;
+    if (await run(null, () => api('room_save', { p_id: r ? r.id : null, p_data: Object.assign(v, r ? { active: r.active } : {}) }))) { toast('Salle enregistrée.'); viewSettings(); }
+  };
+
+  /* flow test */
   const url = h('input', { type: 'url', value: s.webhook_url || '', placeholder: 'https://… (URL du déclencheur du flux)' });
   const testMail = h('input', { type: 'email', placeholder: 'votre e-mail' });
   const testOut = h('span', { class: 'muted', style: 'font-size:13.5px' });
@@ -665,46 +810,76 @@ async function viewSettings() {
       testOut.textContent = !r || !r.done ? 'Envoyé, en attente de réponse du flux…' : (r.status >= 200 && r.status < 300) ? '✓ Le flux a reçu la demande. Vérifiez votre agenda Outlook (demain, 30 min).' : '✗ Échec' + (r.status ? ' (code ' + r.status + ')' : '') + (r.error ? ' : ' + r.error : '') + '. Vérifiez l’URL.';
     } catch (err) { testOut.textContent = msg(err); } finally { btn.disabled = false; }
   };
-  const addAdmin = async () => {
-    const v = await formBox('Ajouter un administrateur', [{ key: 'name', label: 'Nom' }, { key: 'email', label: 'E-mail', type: 'email' }], 'Créer le lien',
-      'Chaque administrateur a son propre lien d’accès, révocable à tout moment.');
-    if (!v) return;
-    const r = await run(null, () => api('admin_add', { p_name: v.name, p_email: v.email }));
-    if (r) { await copy(BASE + '?admin=' + r.token); toast('Accès créé. Lien copié : transmettez-le en privé.'); viewSettings(); }
-  };
-  const appTitle = h('input', { type: 'text', value: s.app_title || '' , placeholder: 'Rendez-vous RH' });
-  const hrContact = h('input', { type: 'text', value: s.hr_contact || '', placeholder: 'les Ressources humaines (rh@…)' });
+
   put(app,
-    h('section', { class: 'hero' }, h('span', { class: 'kicker kline' }, 'Ressources humaines'), h('h1', null, 'Paramètres')),
-    h('div', { class: 'card' }, h('h2', null, 'Général'),
-      h('p', { class: 'muted', style: 'margin:0 0 18px' }, 'Textes communs à toutes les campagnes.'),
-      h('div', { class: 'row' },
-        h('label', { class: 'f grow' }, h('span', null, 'Nom de l’outil'), appTitle, h('small', { class: 'hint' }, 'Affiché dans l’en-tête, à côté du logo.')),
-        h('label', { class: 'f grow' }, h('span', null, 'Contact affiché aux participants'), hrContact, h('small', { class: 'hint' }, 'Complète la phrase « Pour tout changement, contactez … ».')),
-        h('button', { type: 'button', class: 'btn btn-violet', style: 'align-self:flex-start;margin-top:22px', onclick: async e => {
-          const ok = await run(e.currentTarget, async () => { await api('setting_set', { p_key: 'app_title', p_value: appTitle.value }); await api('setting_set', { p_key: 'hr_contact', p_value: hrContact.value }); return true; });
-          if (ok) { setAppTitle(appTitle.value || 'Rendez-vous RH'); me = null; toast('Enregistré.'); }
-        } }, 'Enregistrer'))),
+    h('section', { class: 'hero' }, h('span', { class: 'kicker kline' }, 'Administration'), h('h1', null, 'Paramètres')),
+
+    h('div', { class: 'card' }, h('h2', null, 'Utilisateurs et rôles'),
+      h('p', { class: 'muted', style: 'margin:0' }, 'Qui accède à l’espace RH, avec quel rôle, et sur quelles campagnes.'),
+      h('div', { class: 'tw' }, h('table', null,
+        h('thead', null, h('tr', null, h('th', null, 'Rôle'), h('th', null, 'Campagnes'), h('th', null, 'Annuaire'), h('th', null, 'Paramètres et accès'))),
+        h('tbody', null,
+          h('tr', null, h('td', null, h('strong', null, 'Administrateur')), h('td', null, 'Toutes, tout faire'), h('td', null, 'Gérer'), h('td', null, 'Gérer')),
+          h('tr', null, h('td', null, h('strong', null, 'RH')), h('td', null, 'Créer ; gérer toutes ou seulement les siennes'), h('td', null, 'Gérer'), h('td', { class: 'muted' }, '—')),
+          h('tr', null, h('td', null, h('strong', null, 'Lecture seule')), h('td', null, 'Voir l’avancement, sans liens ni e-mails'), h('td', { class: 'muted' }, '—'), h('td', { class: 'muted' }, '—'))))),
+      h('div', { class: 'spread', style: 'margin-top:22px' }, h('h3', null, plural(users.filter(u => u.active).length, 'utilisateur actif', 'utilisateurs actifs')),
+        h('button', { type: 'button', class: 'btn btn-violet btn-sm', onclick: () => userForm(null) }, 'Ajouter un utilisateur')),
+      h('div', { class: 'tw' }, h('table', null, h('tbody', null, users.map(userRow))))),
+
+    h('div', { class: 'card' }, h('div', { class: 'spread' }, h('h2', null, 'Connexion'),
+        h('span', { class: 'badge ' + (mode === 'links' ? 'b-wait' : 'b-ok') }, modeOpts.find(o => o[0] === mode)[1])),
+      h('p', { class: 'muted', style: 'margin:0 0 16px' }, 'Les participants gardent toujours leur lien personnel, sans connexion. Ce réglage concerne l’espace RH.'),
+      h('div', { class: 'stack' }, modeRadios.map(([v, i, label, hint]) => h('label', { class: 'check' }, i, h('span', null, h('strong', null, label), h('br'), h('span', { class: 'muted', style: 'font-size:13.5px' }, hint))))),
+      noEmail && mode === 'links' ? h('p', { style: 'margin:14px 0 0;font-size:13.5px;color:var(--signal-ink)' }, plural(noEmail, 'utilisateur actif n’a', 'utilisateurs actifs n’ont') + ' pas d’e-mail Microsoft : renseignez-le avant d’activer la connexion Microsoft.') : null,
+      h('div', { class: 'row', style: 'margin-top:16px' }, h('button', { type: 'button', class: 'btn btn-violet', onclick: async e => {
+        const v = modeRadios.find(([, i]) => i.checked)[0];
+        if (v === 'microsoft' && !session) { if (!await confirmBox('Passer en « Microsoft uniquement » ?', 'Vous êtes connecté par lien : testez d’abord la connexion Microsoft en mode « Microsoft + liens ». Sinon vous pourriez perdre l’accès.', 'Continuer quand même', true)) return; }
+        if (await run(e.currentTarget, () => api('setting_set', { p_key: 'hr_login', p_value: v }))) { toast('Mode de connexion enregistré.'); me = null; route(); }
+      } }, 'Enregistrer')),
+      h('details', null, h('summary', null, 'Mise en place de la connexion Microsoft (pour l’équipe IT, une seule fois)'),
+        h('ol', { class: 'steps' },
+          h('li', null, 'Microsoft Entra ID → Inscriptions d’applications → Nouvelle inscription « Rendez-vous RH », comptes de ', h('strong', null, 'cette organisation uniquement'), '.'),
+          h('li', null, 'URI de redirection, plateforme ', h('strong', null, 'Web'), ' : ', h('code', null, CALLBACK_URL), ' ', h('button', { type: 'button', class: 'btn btn-ghost', onclick: async () => toast(await copy(CALLBACK_URL) ? 'Copié.' : 'Copie impossible.') }, 'Copier')),
+          h('li', null, 'Certificats et secrets → nouveau secret client. Noter sa date d’expiration.'),
+          h('li', null, 'Manifeste : ajouter les revendications facultatives ', h('code', null, 'email'), ' et ', h('code', null, 'xms_edov'), ' (jeton d’ID) et ', h('code', null, 'xms_edov'), ' (jeton d’accès).'),
+          h('li', null, 'Transmettre à M-Digital : ID d’application (client), valeur du secret, ID de l’annuaire (tenant).'),
+          h('li', null, 'M-Digital (Supabase → Authentication) : activer le fournisseur ', h('strong', null, 'Azure'), ' avec ces valeurs et l’URL ', h('code', null, 'https://login.microsoftonline.com/<tenant-id>'), ' ; dans URL Configuration, Site URL = ', h('code', null, BASE), '.'),
+          h('li', null, 'Ici : renseigner l’e-mail de chaque utilisateur, passer en « Microsoft + liens », tester, puis « Microsoft uniquement ».')))),
+
+    h('div', { class: 'card' }, h('div', { class: 'spread' }, h('h2', null, 'Salles'), h('button', { type: 'button', class: 'btn btn-violet btn-sm', onclick: () => roomForm(null) }, 'Ajouter une salle')),
+      h('p', { class: 'muted', style: 'margin:0' }, 'Une campagne peut utiliser une salle : elle est ajoutée à l’invitation, et l’outil refuse deux réservations qui se chevauchent dans la même salle, toutes campagnes confondues.'),
+      rooms.length ? h('div', { class: 'tw' }, h('table', null, h('tbody', null, rooms.map(r => h('tr', { style: r.active ? null : 'opacity:.55' },
+        h('td', null, h('strong', null, r.name), h('span', { class: 'sub' }, [r.location, r.capacity ? r.capacity + ' places' : null].filter(Boolean).join(' · ') || '—')),
+        h('td', { style: 'font-size:13.5px' }, r.email || h('span', { class: 'muted' }, 'Sans boîte Outlook'), h('span', { class: 'sub' }, plural(r.campaigns, 'campagne', 'campagnes'))),
+        h('td', { class: 'acts' },
+          h('button', { type: 'button', class: 'btn btn-ghost', onclick: () => roomForm(r) }, 'Modifier'),
+          h('button', { type: 'button', class: 'btn btn-ghost', onclick: async () => { if (await run(null, () => api('room_save', { p_id: r.id, p_data: { name: r.name, email: r.email, location: r.location, capacity: r.capacity, active: !r.active } }))) viewSettings(); } }, r.active ? 'Désactiver' : 'Réactiver'),
+          h('button', { type: 'button', class: 'btn btn-ghost danger', onclick: async () => { if (await confirmBox('Supprimer la salle ' + r.name + ' ?', 'Les campagnes clôturées qui l’utilisaient n’auront plus de salle.', 'Supprimer', true) && await run(null, () => api('room_delete', { p_id: r.id }))) { toast('Salle supprimée.'); viewSettings(); } } }, 'Supprimer')))))))
+        : h('div', { class: 'empty' }, 'Aucune salle enregistrée.')),
+
     h('div', { class: 'card' }, h('div', { class: 'spread' }, h('h2', null, 'Invitations Outlook / Teams'), s.webhook_url ? h('span', { class: 'badge b-ok' }, 'Branché') : h('span', { class: 'badge b-warn' }, 'À configurer')),
-      h('p', { class: 'muted', style: 'margin:0 0 18px' }, 'À chaque réservation, l’outil appelle un flux Power Automate qui crée la réunion depuis la boîte Outlook de son propriétaire (idéalement une boîte RH) et invite la personne et les RH de la campagne. Connecteurs standard : pas de licence premium.'),
-      h('div', { class: 'row' }, h('label', { class: 'f grow' }, h('span', null, 'URL du flux'), url),
+      h('p', { class: 'muted', style: 'margin:0 0 18px' }, 'À chaque réservation, l’outil appelle un flux Power Automate qui crée la réunion depuis la boîte Outlook de son propriétaire (idéalement une boîte RH) et invite la personne, les RH de la campagne et la salle. Connecteurs standard : pas de licence premium.'),
+      h('div', { class: 'row' }, L('URL du flux', url, null, true),
         h('button', { type: 'button', class: 'btn btn-violet', onclick: async e => { if (await run(e.currentTarget, () => api('setting_set', { p_key: 'webhook_url', p_value: url.value }))) { me = null; toast('Enregistré.'); route(); } } }, 'Enregistrer')),
-      h('div', { class: 'row', style: 'margin-top:14px;align-items:center' }, h('label', { class: 'f' }, h('span', null, 'Tester avec'), testMail),
+      h('div', { class: 'row', style: 'margin-top:14px;align-items:center' }, L('Tester avec', testMail),
         h('button', { type: 'button', class: 'btn btn-line', style: 'align-self:flex-end', onclick: test }, 'Envoyer une invitation test'), testOut),
       h('ol', { class: 'steps' },
         h('li', null, 'Dans Teams, ouvrez l’app ', h('strong', null, 'Workflows'), ' (ou make.powerautomate.com) → Créer → ', h('em', null, 'Créer à partir de zéro'), '.'),
         h('li', null, 'Déclencheur ', h('code', null, 'When a Teams webhook request is received'), ', « Qui peut déclencher » : ', h('strong', null, 'Anyone'), '.'),
         h('li', null, 'Action ', h('code', null, 'Parse JSON'), ' — Content : le corps du déclencheur ; Schema : ', h('button', { type: 'button', class: 'btn btn-ghost', onclick: async () => toast(await copy(FLOW_SCHEMA) ? 'Schéma copié.' : 'Copie impossible.') }, 'Copier le schéma')),
-        h('li', null, 'Action Teams ', h('code', null, 'Create a Teams meeting'), ' : Calendar = Calendar · Time zone = (UTC) Coordinated Universal Time · Subject = ', h('code', null, 'subject'), ' · Message = ', h('code', null, 'message'), ' · Start = ', h('code', null, 'start'), ' · End = ', h('code', null, 'end'), ' · Required attendees = ', h('code', null, 'attendees'), '.'),
-        h('li', null, 'Pour les campagnes « Sur place » : ajoutez une Condition sur ', h('code', null, 'online'), ' ; branche Non → Outlook ', h('code', null, 'Create event (V4)'), ' avec Location = ', h('code', null, 'location'), '.'),
+        h('li', null, 'Action Teams ', h('code', null, 'Create a Teams meeting'), ' : Calendar = Calendar · Time zone = (UTC) Coordinated Universal Time · Subject = ', h('code', null, 'subject'), ' · Message = ', h('code', null, 'message'), ' · Start = ', h('code', null, 'start'), ' · End = ', h('code', null, 'end'), ' · Required attendees = ', h('code', null, 'attendees'), ' (inclut la salle).'),
+        h('li', null, 'Pour les campagnes « Sur place » : ajoutez une Condition sur ', h('code', null, 'online'), ' ; branche Non → Outlook ', h('code', null, 'Create event (V4)'), ' avec Location = ', h('code', null, 'location'), ' et les mêmes participants.'),
         h('li', null, 'Enregistrez, copiez l’URL du déclencheur, collez-la ci-dessus puis lancez le test.'))),
-    h('div', { class: 'card' }, h('div', { class: 'spread' }, h('h2', null, 'Administrateurs'), h('button', { type: 'button', class: 'btn btn-violet btn-sm', onclick: addAdmin }, 'Ajouter')),
-      h('p', { class: 'muted', style: 'margin:0' }, 'Chaque lien donne accès à tout l’espace RH. Révoquez un lien dès qu’une personne change de poste.'),
-      h('div', { class: 'tw' }, h('table', null, h('tbody', null, (data.admins || []).map(a => h('tr', null,
-        h('td', null, h('strong', null, a.name), a.me ? h('span', { class: 'badge b-booked', style: 'margin-left:8px' }, 'Vous') : null, h('span', { class: 'sub' }, a.email || 'Ajouté le ' + fmtDate.format(D(a.created_at)))),
-        h('td', { class: 'acts' },
-          h('button', { type: 'button', class: 'btn btn-ghost', onclick: async () => toast(await copy(BASE + '?admin=' + a.token) ? 'Lien copié : transmettez-le en privé.' : 'Copie impossible.') }, 'Copier le lien'),
-          !a.me ? h('button', { type: 'button', class: 'btn btn-ghost danger', onclick: async () => { if (await confirmBox('Révoquer l’accès de ' + a.name + ' ?', 'Son lien cessera immédiatement de fonctionner.', 'Révoquer', true) && await run(null, () => api('admin_remove', { p_id: a.id }))) { toast('Accès révoqué.'); viewSettings(); } } }, 'Révoquer') : null))))))));
+
+    h('div', { class: 'card' }, h('h2', null, 'Général'),
+      h('p', { class: 'muted', style: 'margin:0 0 18px' }, 'Textes communs à toutes les campagnes.'),
+      h('div', { class: 'row' },
+        L('Nom de l’outil', appTitle, 'Affiché dans l’en-tête, à côté du logo.', true),
+        L('Contact affiché aux participants', hrContact, 'Complète la phrase « Pour tout changement, contactez … ».', true),
+        h('button', { type: 'button', class: 'btn btn-violet', style: 'align-self:flex-start;margin-top:22px', onclick: async e => {
+          const ok = await run(e.currentTarget, async () => { await api('setting_set', { p_key: 'app_title', p_value: appTitle.value }); await api('setting_set', { p_key: 'hr_contact', p_value: hrContact.value }); return true; });
+          if (ok) { setAppTitle(appTitle.value || 'Rendez-vous RH'); me = null; toast('Enregistré.'); }
+        } }, 'Enregistrer'))));
 }
 
 function startAdmin() {
@@ -714,7 +889,6 @@ function startAdmin() {
 }
 
 /* ---------------- boot ---------------- */
-if (ATOKEN) startAdmin();
-else if (PTOKEN) startParticipant();
-else fatal('Lien non valide', MSG.invalid_token);
+if (PTOKEN) startParticipant();
+else startAdmin();
 })();
