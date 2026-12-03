@@ -7,7 +7,7 @@ The M-Digital internal tool HR uses to run **booking campaigns**, such as role r
 | Who | Link |
 |---|---|
 | Participant | `https://<domaine>/?t=<jeton personnel>`: copied from the **Suivi** tab, sent with the **E-mail** button, or exported to Excel |
-| HR space | `https://<domaine>/`, then **Se connecter avec Microsoft** once Microsoft sign-in is enabled. During the transition, use the personal access link `?admin=<jeton>`. |
+| HR space | `https://<domaine>/`, then either **Recevoir mon lien** (a one-time sign-in link sent to the work email) or **Se connecter avec Microsoft**. During setup, the personal access link `?admin=<jeton>` also works. |
 
 ## Roles
 
@@ -29,7 +29,7 @@ Each campaign has **owners**: whoever created it, plus anyone added in its setti
 - **Confidentiality**: names on booked slots can be shown or hidden per campaign.
 - **Rules**: minimum booking notice, deadline, one booking per person per campaign.
 - **Rooms**: one room per campaign, added to the invite. Two overlapping bookings in the same room are refused, even across different campaigns.
-- **Paramètres** (admins): users and roles, sign-in mode, rooms, the Power Automate flow (with a test), the tool's name and the HR contact.
+- **Paramètres** (admins): users and roles, sign-in methods and allowed email domains, rooms, the Power Automate flow (with a test), the tool's name and the HR contact.
 
 ## Architecture
 
@@ -38,12 +38,28 @@ Each campaign has **owners**: whoever created it, plus anyone added in its setti
 - **Locking**: `UNIQUE(slot_id)` and `UNIQUE(participant_id)` on `rdv_bookings`. The slot row is locked during booking (`FOR UPDATE`), and a trigger forbids changing a booking (only HR can delete it).
 - **Invites**: when a booking is made, `pg_net` POSTs the payload to a Power Automate flow (trigger *When a Teams webhook request is received*). The flow then runs *Create a Teams meeting* (or *Create event (V4)* for on-site meetings). These are standard connectors and need no premium license.
 
+## Sign-in
+
+HR users sign in with their work email. Three methods, each switched on or off in **Paramètres → Connexion à l’espace RH**:
+
+| Method | How it works | Needs |
+|---|---|---|
+| Lien de connexion par e-mail | The user types their email and receives a link from the HR mailbox. The link works once, for 15 minutes, and opens a 7-day session. Only SHA-256 hashes of links and sessions are stored. At most 5 links per hour per user; the screen answers the same way whether or not the address has access. | The Power Automate flow, with its `login` branch (*Send an email (V2)*) |
+| Compte Microsoft | Supabase Auth with the Azure provider. The email in the Microsoft token must belong to an active user. | One-time IT setup below |
+| Liens d’accès personnels | Permanent `?admin=` link per user. Meant for setup; switch it off afterwards. | Nothing |
+
+Only addresses on the **allowed domains** (comma-separated, e.g. `m-automotive.com, m-automotiv.ma`) can sign in or be added as users. Participants never sign in: they keep their personal `?t=` link.
+
+The database refuses to switch off access links unless an active admin has an email and another method is on, so nobody can lock everyone out.
+
+A daily Vercel cron (`/api/keepalive`) calls the database so a free Supabase project is not paused between campaigns. It can be removed on a paid Supabase plan.
+
 ## Microsoft sign-in (one-time setup with IT)
 
 1. In Entra ID, go to App registrations and create « Rendez-vous RH ». Account type: this organization only. Web redirect URI: `https://xyckgatnleldpurkhkxa.supabase.co/auth/v1/callback`.
 2. Create a client secret and note when it expires. In the manifest, add the optional claims `email` and `xms_edov` to the ID token, and `xms_edov` to the access token.
 3. In Supabase, open Authentication → Providers → **Azure**. Enter the client ID, the secret, and `https://login.microsoftonline.com/<tenant-id>`. Under URL Configuration, set the Site URL to `https://mdigital-rdv.vercel.app/`.
-4. In the tool's Paramètres: add each user's email, switch to « Microsoft + liens », test sign-in, then switch to « Microsoft uniquement ».
+4. In the tool's Paramètres → Connexion: tick « Compte Microsoft », check that each user has their email, test sign-in, then untick « Liens d’accès personnels ».
 
 ## Database
 

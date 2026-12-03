@@ -1,12 +1,16 @@
--- Rendez-vous RH — v3 API: roles (admin / rh / viewer), campaign owners, meeting rooms, Microsoft sign-in.
--- Depends on 20261202_02_rdv_v3_roles_rooms_schema (applied). Safe to re-run: only CREATE OR REPLACE + grants.
+-- Rendez-vous RH — v3 API: roles (admin / rh / viewer), campaign owners, meeting rooms, sign-in methods.
+-- Depends on 02 (roles/rooms schema) and 04 (sign-in: e-mail link, Microsoft, access links). Only CREATE OR REPLACE + grants.
 
 -- ---------- public config (login screen) ----------
 create or replace function public.rdv_public_config() returns jsonb
 language sql stable security definer set search_path = public as $$
   select jsonb_build_object(
     'app_title', (select value from rdv_settings where key = 'app_title'),
-    'hr_login', coalesce((select value from rdv_settings where key = 'hr_login'), 'links'));
+    'login_email', coalesce((select value from rdv_settings where key = 'login_email'), 'on') = 'on'
+                   and (select value is not null from rdv_settings where key = 'webhook_url'),
+    'login_microsoft', coalesce((select value from rdv_settings where key = 'login_microsoft'), 'off') = 'on',
+    'login_links', coalesce((select value from rdv_settings where key = 'login_links'), 'on') = 'on',
+    'allowed_domain', (select value from rdv_settings where key = 'allowed_domain'));
 $$;
 
 -- ---------- participant board (adds the room as location) ----------
@@ -58,7 +62,9 @@ begin
   return jsonb_build_object('id', v.id, 'name', v.name, 'email', v.email, 'role', v.role, 'all_campaigns', v.all_campaigns,
     'org', (select value from rdv_settings where key = 'org_name'),
     'app_title', (select value from rdv_settings where key = 'app_title'),
-    'hr_login', coalesce((select value from rdv_settings where key = 'hr_login'), 'links'),
+    'login_email', coalesce((select value from rdv_settings where key = 'login_email'), 'on'),
+    'login_microsoft', coalesce((select value from rdv_settings where key = 'login_microsoft'), 'off'),
+    'login_links', coalesce((select value from rdv_settings where key = 'login_links'), 'on'),
     'webhook', (select value is not null from rdv_settings where key = 'webhook_url'));
 end $$;
 
@@ -466,18 +472,24 @@ language plpgsql volatile security definer set search_path = public as $$
 declare u rdv_admins := _rdv_admin(p_token);
 begin
   perform _rdv_need(u, 'admin');
-  if p_key not in ('webhook_url', 'org_name', 'app_title', 'hr_contact', 'hr_login') then raise exception 'bad_setting'; end if;
-  if p_key = 'webhook_url' and nullif(trim(coalesce(p_value, '')), '') is not null and trim(p_value) not like 'https://%' then
+  if p_key not in ('webhook_url', 'org_name', 'app_title', 'hr_contact', 'login_email', 'login_microsoft', 'login_links', 'allowed_domain', 'app_url') then
+    raise exception 'bad_setting';
+  end if;
+  if p_key in ('webhook_url', 'app_url') and nullif(trim(coalesce(p_value, '')), '') is not null and trim(p_value) not like 'https://%' then
     raise exception 'bad_url';
   end if;
-  if p_key = 'hr_login' then
-    if p_value not in ('links', 'both', 'microsoft') then raise exception 'bad_setting'; end if;
-    -- never lock everyone out: Microsoft-only needs at least one active admin with an e-mail
-    if p_value = 'microsoft' and not exists (select 1 from rdv_admins where role = 'admin' and active and email is not null) then
-      raise exception 'no_admin_email';
+  if p_key like 'login_%' and p_value not in ('on', 'off') then raise exception 'bad_setting'; end if;
+  if p_key = 'allowed_domain' then p_value := lower(trim(both '@ ' from coalesce(p_value, ''))); end if;
+  insert into rdv_settings (key, value) values (p_key, nullif(trim(coalesce(p_value, '')), ''))
+  on conflict (key) do update set value = excluded.value;
+  -- never lock everyone out: without access links, an active admin must be able to sign in by e-mail or Microsoft
+  if coalesce((select value from rdv_settings where key = 'login_links'), 'on') = 'off' then
+    if not exists (select 1 from rdv_admins where role = 'admin' and active and email is not null) then raise exception 'no_admin_email'; end if;
+    if coalesce((select value from rdv_settings where key = 'login_email'), 'on') = 'off'
+       and coalesce((select value from rdv_settings where key = 'login_microsoft'), 'off') = 'off' then
+      raise exception 'no_login_method';
     end if;
   end if;
-  update rdv_settings set value = nullif(trim(coalesce(p_value, '')), '') where key = p_key;
   return true;
 end $$;
 
@@ -488,6 +500,11 @@ begin
   perform _rdv_need(me, 'admin');
   if nullif(trim(coalesce(p_data->>'name', '')), '') is null then raise exception 'person_invalid'; end if;
   if v_role not in ('admin', 'rh', 'viewer') then raise exception 'bad_setting'; end if;
+  if nullif(trim(coalesce(p_data->>'email', '')), '') is not null
+     and nullif((select value from rdv_settings where key = 'allowed_domain'), '') is not null
+     and lower(trim(p_data->>'email')) not like '%@' || (select value from rdv_settings where key = 'allowed_domain') then
+    raise exception 'domain_not_allowed';
+  end if;
   begin
     if p_id is null then
       insert into rdv_admins (name, email, role, all_campaigns)
@@ -518,6 +535,7 @@ begin
   perform _rdv_need(me, 'admin');
   update rdv_admins set token = encode(extensions.gen_random_bytes(20), 'hex') where id = p_id returning token into v_t;
   if v_t is null then raise exception 'not_found'; end if;
+  delete from rdv_sessions where user_id = p_id;
   return v_t;
 end $$;
 
@@ -558,7 +576,7 @@ begin
       'start', to_char(v_start at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS'),
       'end', to_char((v_start + interval '30 minutes') at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS'),
       'subject', '[TEST] Outil de rendez-vous RH', 'message', 'Invitation de test : vous pouvez la supprimer.',
-      'online', true, 'location', '', 'room', '', 'roomName', ''),
+      'online', true, 'location', '', 'room', '', 'roomName', '', 'link', ''),
     headers := '{"Content-Type": "application/json"}'::jsonb) into v_req;
   return v_req;
 end $$;
@@ -576,7 +594,7 @@ end $$;
 -- ================= permissions: only the rdv_ API is reachable (anonymous link holders and Microsoft-signed-in users) =================
 revoke execute on all functions in schema public from public, anon, authenticated;
 grant execute on function
-  public.rdv_public_config(),
+  public.rdv_public_config(), public.rdv_login_request(text), public.rdv_login_exchange(text), public.rdv_a_logout(text),
   public.rdv_board(text), public.rdv_book(text, uuid),
   public.rdv_a_whoami(text), public.rdv_a_campaigns(text), public.rdv_a_campaign(text, uuid),
   public.rdv_a_campaign_save(text, uuid, jsonb), public.rdv_a_campaign_duplicate(text, uuid),
